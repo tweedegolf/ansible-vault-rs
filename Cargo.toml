@@ -10,10 +10,11 @@ keywords = ["ansible", "crypto"]
 categories = ["cryptography", "encoding"]
 
 [dependencies]
-hmac = "0.10"
-sha2 = "0.9"
-pbkdf2 = "0.7"
-aes-ctr = "0.6"
-block-padding = "0.2"
+hmac = "0.12"
+sha2 = "0.10"
+pbkdf2 = "0.12"
+aes = "0.8"
+ctr = "0.9"
+block-padding = "0.3"
 hex = "0.4"
-rand = "0.8"
+rand = "0.9"

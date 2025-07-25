@@ -24,15 +24,17 @@ mod errors;
 
 pub use crate::errors::VaultError;
 use crate::errors::*;
-use aes_ctr::cipher::{NewStreamCipher, SyncStreamCipher};
-use aes_ctr::Aes256Ctr;
-use block_padding::{Padding, Pkcs7};
-use hmac::{Hmac, Mac, NewMac};
+use aes::cipher::KeyIvInit;
+use aes::cipher::StreamCipher;
+use aes::Aes256;
+use ctr::Ctr128BE;
+use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2;
 use rand::Rng;
 use sha2::Sha256;
 use std::fs::File;
 use std::io::{BufRead, Read};
+use std::iter::repeat_n;
 use std::path::Path;
 
 const VAULT_1_1_PREFIX: &str = "$ANSIBLE_VAULT;1.1;AES256";
@@ -43,18 +45,18 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Verify vault data with derived key2 and hmac authentication
 fn verify_vault(key: &[u8], ciphertext: &[u8], crypted_hmac: &[u8]) -> Result<()> {
-    let mut hmac = HmacSha256::new_varkey(key)?;
-    hmac.update(&ciphertext);
-    Ok(hmac.verify(crypted_hmac)?)
+    let mut mac = HmacSha256::new_from_slice(key)?;
+    mac.update(ciphertext);
+    Ok(mac.verify_slice(crypted_hmac)?)
 }
 
 /// Generate derived keys and initialization vector from given key and salt
 fn generate_derived_key(
     key: &str,
     salt: &[u8],
-) -> ([u8; KEY_SIZE], [u8; KEY_SIZE], [u8; AES_BLOCK_SIZE]) {
+) -> Result<([u8; KEY_SIZE], [u8; KEY_SIZE], [u8; AES_BLOCK_SIZE])> {
     let mut hmac_buffer = [0; 2 * KEY_SIZE + AES_BLOCK_SIZE];
-    pbkdf2::<HmacSha256>(key.as_bytes(), salt, 10000, &mut hmac_buffer);
+    pbkdf2::<HmacSha256>(key.as_bytes(), salt, 10000, &mut hmac_buffer)?;
 
     let mut key1 = [0u8; KEY_SIZE];
     let mut key2 = [0u8; KEY_SIZE];
@@ -63,7 +65,7 @@ fn generate_derived_key(
     key2.copy_from_slice(&hmac_buffer[KEY_SIZE..2 * KEY_SIZE]);
     iv.copy_from_slice(&hmac_buffer[2 * KEY_SIZE..2 * KEY_SIZE + AES_BLOCK_SIZE]);
 
-    (key1, key2, iv)
+    Ok((key1, key2, iv))
 }
 
 /// Decrypt ansible-vault payload (without header, no indentation nor carriage returns)
@@ -93,32 +95,48 @@ pub fn decrypt<T: Read>(mut input: T, key: &str) -> Result<Vec<u8>> {
     // extract salt, hmac and crypted data
     let mut lines = unhex_payload.lines();
     let salt = hex::decode(
-        &lines
+        lines
             .next()
             .ok_or_else(|| VaultError::from_kind(ErrorKind::InvalidFormat))?,
     )?;
     let hmac_verify = hex::decode(
-        &lines
+        lines
             .next()
             .ok_or_else(|| VaultError::from_kind(ErrorKind::InvalidFormat))?,
     )?;
     let mut ciphertext = hex::decode(
-        &lines
+        lines
             .next()
             .ok_or_else(|| VaultError::from_kind(ErrorKind::InvalidFormat))?,
     )?;
 
-    // check data integrity
-    let (key1, key2, iv) = &generate_derived_key(key, salt.as_slice());
-    verify_vault(key2, &ciphertext, &hmac_verify)?;
+    // Key derivation
+    let (key1, key2, iv) = generate_derived_key(key, &salt)?;
 
-    // decrypt message
-    let mut cipher = Aes256Ctr::new_var(key1, iv)?;
+    // HMAC verification
+    verify_vault(&key2, &ciphertext, &hmac_verify)?;
+
+    // Decrypt
+    let mut cipher = Aes256Ctr::new(&key1.into(), &iv.into());
     cipher.apply_keystream(&mut ciphertext);
-    let n = Pkcs7::unpad(&ciphertext)?.len();
-    ciphertext.truncate(n);
 
-    Ok(ciphertext)
+    // Unpad
+    // Manual PKCS#7 unpadding
+    let unpadded = {
+        let pad_len = *ciphertext.last().ok_or("Empty ciphertext")? as usize;
+        if pad_len == 0 || pad_len > ciphertext.len() {
+            return Err("Invalid padding length".into());
+        }
+
+        let (data, padding) = ciphertext.split_at(ciphertext.len() - pad_len);
+        if !padding.iter().all(|&b| b as usize == pad_len) {
+            return Err("Invalid PKCS#7 padding".into());
+        }
+
+        data.to_vec()
+    };
+
+    Ok(unpadded)
 }
 
 /// Decrypt an ansible vault formated stream
@@ -147,10 +165,9 @@ pub fn decrypt_vault<T: Read>(input: T, key: &str) -> Result<Vec<u8>> {
     }
 
     let payload = lines
-        .filter_map(|i| i.ok())
+        .map_while(std::result::Result::ok)
         .map(|s| s.trim().to_owned())
-        .collect::<Vec<String>>()
-        .join("");
+        .collect::<String>();
 
     decrypt(payload.as_bytes(), key)
 }
@@ -209,38 +226,39 @@ pub fn encrypt_vault<T: Read>(input: T, key: &str) -> Result<String> {
 ///  let lipsum = "Lorem ipsum dolor";
 ///  let decoded = encrypt(lipsum.as_bytes(),"hush").unwrap();
 /// ```
+type Aes256Ctr = Ctr128BE<Aes256>;
+
 pub fn encrypt<T: Read>(mut input: T, key: &str) -> Result<String> {
-    // Pad input data
+    // Read input and pad it
     let mut buffer = Vec::new();
     input.read_to_end(&mut buffer)?;
-    let pos = buffer.len();
-    let pad_len = AES_BLOCK_SIZE - (pos % AES_BLOCK_SIZE);
-    buffer.resize(pos + pad_len, 0);
-    let mut block_buffer = Pkcs7::pad(buffer.as_mut_slice(), pos, AES_BLOCK_SIZE)?;
+    let pad_len = AES_BLOCK_SIZE - (buffer.len() % AES_BLOCK_SIZE);
+    let mut padded_data = buffer.clone();
+    padded_data.extend(repeat_n(pad_len as u8, pad_len));
 
-    // Derive cryptographic keys
-    let salt = rand::thread_rng().gen::<[u8; 32]>();
-    let (key1, key2, iv) = &generate_derived_key(key, &salt);
+    // Generate salt and derive keys
+    let salt = rand::rng().random::<[u8; 32]>();
+    let (enc_key, hmac_key, iv) = generate_derived_key(key, &salt)?;
 
-    // Encrypt data
-    let mut cipher = Aes256Ctr::new_var(key1, iv)?;
-    cipher.apply_keystream(&mut block_buffer);
+    // Encrypt using AES-CTR
+    let mut cipher = Aes256Ctr::new(&enc_key.into(), &iv.into());
+    let mut ciphertext = padded_data.clone();
+    cipher.apply_keystream(&mut ciphertext);
 
-    // Message authentication
-    let mut mac = HmacSha256::new_varkey(key2)?;
-    mac.update(block_buffer);
-    let result = mac.finalize();
-    let b_hmac = result.into_bytes();
+    // Compute HMAC
+    let mut mac = HmacSha256::new_from_slice(&hmac_key)?;
+    mac.update(&ciphertext);
+    let hmac_result = mac.finalize().into_bytes();
 
-    // Format data
-    let ciphertext = format!(
+    // Format output
+    let output = format!(
         "{}\n{}\n{}",
         hex::encode(salt),
-        hex::encode(b_hmac),
-        hex::encode(block_buffer)
+        hex::encode(hmac_result),
+        hex::encode(ciphertext)
     );
 
-    Ok(hex::encode(ciphertext))
+    Ok(hex::encode(output)) // Double-hex-encoded like original code
 }
 
 /// Encrypt a file to an ansible_vault string
@@ -287,5 +305,4 @@ mod tests {
         let decoded_str = String::from_utf8(decoded).unwrap();
         assert_eq!(lipsum, decoded_str);
     }
-
 }

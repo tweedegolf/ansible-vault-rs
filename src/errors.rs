@@ -1,6 +1,6 @@
-use aes_ctr::cipher::stream::InvalidKeyNonceLength;
-use block_padding::{PadError, UnpadError};
-use hmac::crypto_mac::MacError;
+use aes::cipher::InvalidLength;
+use block_padding::UnpadError;
+use hmac::digest::MacError;
 use std::error::Error;
 use std::fmt;
 
@@ -97,8 +97,8 @@ impl From<hex::FromHexError> for VaultError {
     }
 }
 
-impl From<hmac::crypto_mac::InvalidKeyLength> for VaultError {
-    fn from(error: hmac::crypto_mac::InvalidKeyLength) -> Self {
+impl From<InvalidLength> for VaultError {
+    fn from(error: InvalidLength) -> Self {
         VaultError::new(ErrorKind::InvalidFormat, &error.to_string())
     }
 }
@@ -109,20 +109,8 @@ impl From<MacError> for VaultError {
     }
 }
 
-impl From<PadError> for VaultError {
-    fn from(_error: PadError) -> Self {
-        VaultError::new(ErrorKind::InvalidFormat, "Padding error")
-    }
-}
-
 impl From<UnpadError> for VaultError {
     fn from(_error: UnpadError) -> Self {
         VaultError::new(ErrorKind::InvalidFormat, "Padding error")
-    }
-}
-
-impl From<InvalidKeyNonceLength> for VaultError {
-    fn from(error: InvalidKeyNonceLength) -> Self {
-        VaultError::new(ErrorKind::InvalidFormat, &error.to_string())
     }
 }
